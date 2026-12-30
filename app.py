@@ -1,0 +1,521 @@
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import socket
+import struct
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.environ.get("DATA_FILE", "/data/devices.json")
+DEFAULT_BROADCAST = os.environ.get("WOL_BROADCAST", "255.255.255.255").strip()
+DEFAULT_PORT = int(os.environ.get("WOL_PORT", "9"))
+TOKEN = os.environ.get("WOL_TOKEN", "").strip()
+HTTP_PORT = int(os.environ.get("PORT", "8080"))
+
+_lock = threading.Lock()
+
+
+def normalize_mac(value):
+    raw = re.sub(r"[^0-9a-fA-F]", "", str(value))
+    if len(raw) != 12:
+        raise ValueError("MAC 地址格式不正确，应为 AA:BB:CC:DD:EE:FF")
+    return ":".join(raw[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+def sanitize_device(item):
+    if not isinstance(item, dict):
+        raise ValueError("设备数据格式不正确")
+    name = str(item.get("name", "")).strip() or "未命名设备"
+    mac = normalize_mac(item.get("mac", ""))
+    broadcast = str(item.get("broadcast", "")).strip() or DEFAULT_BROADCAST
+    try:
+        port = int(item.get("port") or DEFAULT_PORT)
+    except (TypeError, ValueError):
+        raise ValueError("端口必须是数字")
+    if not 1 <= port <= 65535:
+        raise ValueError("端口超出范围")
+    device = {"name": name, "mac": mac, "broadcast": broadcast, "port": port}
+    ip = str(item.get("ip") or "").strip()
+    if ip:
+        try:
+            device["ip"] = str(ipaddress.IPv4Address(ip))
+        except ValueError:
+            raise ValueError("IP 地址格式不正确，例如 192.168.0.35")
+    return device
+
+
+def load_devices():
+    if not os.path.exists(DATA_FILE):
+        return []
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_devices(devices):
+    parent = os.path.dirname(DATA_FILE) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(devices, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_FILE)
+
+
+def init_data():
+    if os.path.exists(DATA_FILE):
+        return
+    raw = os.environ.get("WOL_DEVICES", "").strip()
+    devices = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                devices = [sanitize_device(d) for d in parsed]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    save_devices(devices)
+
+
+def send_magic_packet(mac, broadcast=None, port=None):
+    mac_bytes = bytes.fromhex(normalize_mac(mac).replace(":", ""))
+    packet = b"\xff" * 6 + mac_bytes * 16
+    broadcast = (str(broadcast).strip() if broadcast else "") or DEFAULT_BROADCAST
+    port = int(port) if port else DEFAULT_PORT
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.sendto(packet, (broadcast, port))
+    return len(packet)
+
+
+def ipv4_interfaces():
+    ifaces = []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for _, name in socket.if_nameindex():
+            if name == "lo" or name.startswith(("docker", "br-", "veth")):
+                continue
+            try:
+                req = struct.pack("256s", name[:15].encode())
+                ip = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, req)[20:24])
+                mask = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x891b, req)[20:24])
+            except OSError:
+                continue
+            ip_int = struct.unpack("!I", socket.inet_aton(ip))[0]
+            mask_int = struct.unpack("!I", socket.inet_aton(mask))[0]
+            prefix = bin(mask_int).count("1")
+            if prefix < 22:
+                continue
+            ifaces.append({
+                "name": name,
+                "ip": ip,
+                "network": socket.inet_ntoa(struct.pack("!I", ip_int & mask_int)),
+                "prefix": prefix,
+                "size": 1 << (32 - prefix),
+            })
+    finally:
+        sock.close()
+    return ifaces
+
+
+def read_arp_table():
+    entries = {}
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as f:
+            lines = f.readlines()[1:]
+    except OSError:
+        return entries
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        ip, mac = parts[0], parts[3]
+        if mac == "00:00:00:00:00:00" or ip == "0.0.0.0":
+            continue
+        entries[ip] = mac.upper()
+    return entries
+
+
+_HOSTNAME_CACHE_TTL = 600
+_HOSTNAME_WORKERS = 16
+_dns_slots = threading.BoundedSemaphore(_HOSTNAME_WORKERS)
+_hostname_cache = {}
+_hostname_cache_lock = threading.Lock()
+
+
+def _cached_hostname(ip, now):
+    with _hostname_cache_lock:
+        entry = _hostname_cache.get(ip)
+        if entry is None or entry[1] <= now:
+            return None
+        return entry[0]
+
+
+def _resolve_hostname(ip):
+    name = ""
+    try:
+        resolved = socket.gethostbyaddr(ip)[0]
+        if resolved != ip:
+            name = resolved
+    except Exception:
+        pass
+    finally:
+        with _hostname_cache_lock:
+            _hostname_cache[ip] = (name, time.time() + _HOSTNAME_CACHE_TTL)
+        _dns_slots.release()
+
+
+def reverse_hostnames(ips, timeout=1.2):
+    now = time.time()
+    found = {}
+    pending = []
+    for ip in ips:
+        cached = _cached_hostname(ip, now)
+        if cached is not None:
+            if cached:
+                found[ip] = cached
+        else:
+            pending.append(ip)
+
+    threads = []
+    for ip in pending:
+        if not _dns_slots.acquire(blocking=False):
+            break  # 并发解析名额已满，剩余主机下次扫描再查
+        t = threading.Thread(target=_resolve_hostname, args=(ip,), daemon=True)
+        t.start()
+        threads.append((ip, t))
+
+    deadline = time.time() + timeout
+    for _, t in threads:
+        t.join(max(0.0, deadline - time.time()))
+    for ip, t in threads:
+        if not t.is_alive():
+            name = _cached_hostname(ip, time.time())
+            if name:
+                found[ip] = name
+    return found
+
+
+def remember_device_ips(hosts):
+    ip_by_mac = {}
+    for h in hosts:
+        mac = str(h.get("mac", "")).upper()
+        ip = str(h.get("ip", "")).strip()
+        if mac and ip:
+            ip_by_mac[mac] = ip
+    if not ip_by_mac:
+        return
+    with _lock:
+        devices = load_devices()
+        changed = False
+        for d in devices:
+            ip = ip_by_mac.get(str(d.get("mac", "")).upper())
+            if ip and d.get("ip") != ip:
+                d["ip"] = ip
+                changed = True
+        if changed:
+            save_devices(devices)
+
+
+def scan_lan():
+    ifaces = ipv4_interfaces()
+    own_ips = {itf["ip"] for itf in ifaces}
+    networks = []
+    targets = []
+    seen = set()
+    for itf in ifaces:
+        networks.append("%s/%d" % (itf["network"], itf["prefix"]))
+        base = struct.unpack("!I", socket.inet_aton(itf["network"]))[0]
+        for offset in range(1, itf["size"] - 1):
+            ip = socket.inet_ntoa(struct.pack("!I", base + offset))
+            if ip in own_ips or ip in seen:
+                continue
+            seen.add(ip)
+            targets.append(ip)
+    targets = targets[:1024]
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.setblocking(False)
+    try:
+        for _ in range(2):
+            for ip in targets:
+                try:
+                    probe.sendto(b"\x00", (ip, 9))
+                except OSError:
+                    pass
+            time.sleep(0.5)
+    finally:
+        probe.close()
+
+    arp = read_arp_table()
+    hosts = [{"ip": ip, "mac": mac} for ip, mac in arp.items() if ip in seen]
+    names = reverse_hostnames([h["ip"] for h in hosts])
+    for h in hosts:
+        name = names.get(h["ip"], "")
+        h["hostname"] = "" if name == h["ip"] else name
+    hosts.sort(key=lambda h: struct.unpack("!I", socket.inet_aton(h["ip"]))[0])
+    return {"networks": networks, "devices": hosts}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "WOL/1.0"
+
+    def log_message(self, fmt, *args):
+        msg = re.sub(r"\?[^\s\"]*", "", fmt % args)
+        print("%s - %s" % (self.address_string(), msg), flush=True)
+
+    def _send(self, status, body, content_type="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, status, obj):
+        self._send(status, json.dumps(obj, ensure_ascii=False))
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 1024 * 1024:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, json.JSONDecodeError):
+            return None
+
+    def _authorized(self):
+        if not TOKEN:
+            return True
+        return self.headers.get("X-Token", "").strip() == TOKEN
+
+    def _require_auth(self):
+        if self._authorized():
+            return True
+        self._json(401, {"error": "未授权，请提供访问令牌"})
+        return False
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/" or path == "/index.html":
+            try:
+                with open(os.path.join(APP_DIR, "index.html"), "rb") as f:
+                    self._send(200, f.read(), "text/html; charset=utf-8")
+            except OSError:
+                self._send(500, "index.html missing", "text/plain; charset=utf-8")
+            return
+        if path == "/healthz":
+            self._json(200, {"ok": True})
+            return
+        if path == "/api/scan":
+            if not self._require_auth():
+                return
+            try:
+                result = scan_lan()
+            except OSError as exc:
+                self._json(500, {"error": "扫描失败: %s" % exc})
+                return
+            remember_device_ips(result["devices"])
+            self._json(200, result)
+            return
+        if path == "/api/status":
+            if not self._require_auth():
+                return
+            try:
+                result = scan_lan()
+            except OSError as exc:
+                self._json(500, {"error": "状态检测失败: %s" % exc})
+                return
+            remember_device_ips(result["devices"])
+            macs = sorted({h["mac"] for h in result["devices"]})
+            self._json(200, {"macs": macs, "hosts": result["devices"]})
+            return
+        if path == "/api/devices":
+            if not self._require_auth():
+                return
+            with _lock:
+                devices = load_devices()
+            self._json(200, {"devices": devices})
+            return
+        if path == "/api/config":
+            if not self._require_auth():
+                return
+            self._json(200, {
+                "default_broadcast": DEFAULT_BROADCAST,
+                "default_port": DEFAULT_PORT,
+                "token_required": bool(TOKEN),
+            })
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path not in ("/api/wake", "/api/devices"):
+            self._json(404, {"error": "not found"})
+            return
+        if not self._require_auth():
+            return
+        body = self._read_json()
+        if body is None:
+            self._json(400, {"error": "请求体不是合法 JSON"})
+            return
+
+        if path == "/api/wake":
+            last_wake = None
+            target_mac = None
+            try:
+                broadcast = body.get("broadcast")
+                port = body.get("port")
+                if body.get("index") is not None:
+                    with _lock:
+                        devices = load_devices()
+                    idx = int(body["index"])
+                    if idx < 0 or idx >= len(devices):
+                        raise ValueError("设备不存在")
+                    device = devices[idx]
+                    mac = device["mac"]
+                    broadcast = broadcast or device.get("broadcast")
+                    port = port or device.get("port")
+                    target_mac = mac
+                else:
+                    mac = body.get("mac", "")
+                sent = send_magic_packet(mac, broadcast, port)
+                if target_mac:
+                    with _lock:
+                        devices = load_devices()
+                        for d in devices:
+                            if d.get("mac") == target_mac:
+                                last_wake = int(time.time())
+                                d["last_wake"] = last_wake
+                                save_devices(devices)
+                                break
+            except (ValueError, OSError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            print("WOL sent -> %s broadcast=%s port=%s (%d bytes)" % (
+                normalize_mac(mac), broadcast or DEFAULT_BROADCAST, port or DEFAULT_PORT, sent), flush=True)
+            self._json(200, {
+                "ok": True,
+                "mac": normalize_mac(mac),
+                "broadcast": broadcast or DEFAULT_BROADCAST,
+                "port": int(port) if port else DEFAULT_PORT,
+                "bytes": sent,
+                "last_wake": last_wake,
+            })
+            return
+
+        if path == "/api/devices":
+            try:
+                device = sanitize_device(body)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            conflict = False
+            with _lock:
+                devices = load_devices()
+                if any(d.get("mac") == device["mac"] for d in devices):
+                    conflict = True
+                else:
+                    devices.append(device)
+                    save_devices(devices)
+            if conflict:
+                self._json(409, {"error": "该 MAC 地址已存在"})
+                return
+            self._json(201, {"device": device, "devices": devices})
+            return
+
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/api/devices":
+            self._json(404, {"error": "not found"})
+            return
+        if not self._require_auth():
+            return
+        body = self._read_json()
+        if body is None:
+            self._json(400, {"error": "请求体不是合法 JSON"})
+            return
+        try:
+            idx = int(body.get("index"))
+        except (TypeError, ValueError):
+            self._json(400, {"error": "缺少 index"})
+            return
+        device = None
+        status = 200
+        error = None
+        with _lock:
+            devices = load_devices()
+            if idx < 0 or idx >= len(devices):
+                status, error = 404, "设备不存在"
+            else:
+                try:
+                    device = sanitize_device(body)
+                except ValueError as exc:
+                    status, error = 400, str(exc)
+            if error is None and any(
+                i != idx and d.get("mac") == device["mac"]
+                for i, d in enumerate(devices)
+            ):
+                status, error = 409, "该 MAC 地址已存在"
+            if error is None:
+                old = devices[idx]
+                if old.get("last_wake"):
+                    device["last_wake"] = old["last_wake"]
+                if "ip" not in device and old.get("ip"):
+                    device["ip"] = old["ip"]
+                devices[idx] = device
+                save_devices(devices)
+        if error is not None:
+            self._json(status, {"error": error})
+            return
+        self._json(200, {"device": device, "devices": devices})
+
+    def do_DELETE(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/api/devices":
+            self._json(404, {"error": "not found"})
+            return
+        if not self._require_auth():
+            return
+        body = self._read_json()
+        if body is None or body.get("index") is None:
+            self._json(400, {"error": "缺少 index"})
+            return
+        try:
+            idx = int(body["index"])
+        except (TypeError, ValueError):
+            self._json(400, {"error": "index 必须是数字"})
+            return
+        with _lock:
+            devices = load_devices()
+            if idx < 0 or idx >= len(devices):
+                self._json(404, {"error": "设备不存在"})
+                return
+            removed = devices.pop(idx)
+            save_devices(devices)
+        self._json(200, {"ok": True, "removed": removed, "devices": devices})
+
+
+def main():
+    init_data()
+    server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
+    print("WOL web/API listening on http://0.0.0.0:%d" % HTTP_PORT, flush=True)
+    print("Default broadcast=%s port=%d token=%s" % (
+        DEFAULT_BROADCAST, DEFAULT_PORT, "on" if TOKEN else "off"), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
