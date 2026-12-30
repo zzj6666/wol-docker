@@ -10,7 +10,9 @@ import socket
 import struct
 import threading
 import time
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.environ.get("DATA_FILE", "/data/devices.json")
@@ -22,11 +24,24 @@ AUTH_FILE = os.environ.get("AUTH_FILE") or os.path.join(
 TOKEN = os.environ.get("WOL_TOKEN", "").strip()
 ENV_PASSWORD = os.environ.get("WOL_PASSWORD", "").strip() or TOKEN
 HTTP_PORT = int(os.environ.get("PORT", "8080"))
+BIND_HOST = os.environ.get("WOL_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
+REQUIRE_HTTPS = os.environ.get("WOL_REQUIRE_HTTPS", "").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+TRUST_PROXY = os.environ.get("WOL_TRUST_PROXY", "auto").strip().lower()
+SESSION_TTL = max(300, int(os.environ.get("WOL_SESSION_HOURS", "168")) * 3600)
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_WINDOW = 900
 PBKDF2_ITERATIONS = 120000
+COOKIE_NAME = "wol_session"
 
 _lock = threading.Lock()
 _auth_lock = threading.Lock()
 _stored_auth = None
+_sessions = {}
+_sessions_lock = threading.Lock()
+_login_failures = {}
+_login_failures_lock = threading.Lock()
 
 
 def normalize_mac(value):
@@ -167,6 +182,42 @@ def set_password(password):
         os.replace(tmp, AUTH_FILE)
         _stored_auth = {"salt": salt, "hash": digest, "iterations": PBKDF2_ITERATIONS}
         return True
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_session():
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _sessions_lock:
+        expired = [k for k, exp in _sessions.items() if exp <= now]
+        for k in expired:
+            del _sessions[k]
+        _sessions[_token_hash(token)] = now + SESSION_TTL
+    return token
+
+
+def session_valid(token):
+    if not token:
+        return False
+    key = _token_hash(token)
+    now = time.time()
+    with _sessions_lock:
+        exp = _sessions.get(key)
+        if exp is None:
+            return False
+        if exp <= now:
+            del _sessions[key]
+            return False
+        return True
+
+
+def destroy_session(token):
+    if token:
+        with _sessions_lock:
+            _sessions.pop(_token_hash(token), None)
 
 
 def send_magic_packet(mac, broadcast=None, port=None):
@@ -350,23 +401,45 @@ def scan_lan():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "WOL/1.0"
+    server_version = "WOL"
+    sys_version = ""
+    timeout = 20
+
+    def version_string(self):
+        return "WOL"
 
     def log_message(self, fmt, *args):
         msg = re.sub(r"\?[^\s\"]*", "", fmt % args)
         print("%s - %s" % (self.address_string(), msg), flush=True)
 
-    def _send(self, status, body, content_type="application/json; charset=utf-8"):
+    def _is_https(self):
+        proto = self.headers.get("X-Forwarded-Proto", "")
+        return proto.split(",")[0].strip().lower() == "https"
+
+    def _send(self, status, body, content_type="application/json; charset=utf-8", extra_headers=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if "text/html" not in content_type:
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        if self._is_https():
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
-    def _json(self, status, obj):
-        self._send(status, json.dumps(obj, ensure_ascii=False))
+    def _json(self, status, obj, extra_headers=None):
+        self._send(status, json.dumps(obj, ensure_ascii=False), extra_headers=extra_headers)
 
     def _read_json(self):
         try:
@@ -377,26 +450,171 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return None
 
-    def _authorized(self):
-        return password_matches(self.headers.get("X-Token", "").strip())
+    def _client_ip(self):
+        peer = self.client_address[0]
+        if TRUST_PROXY == "auto":
+            try:
+                addr = ipaddress.ip_address(peer)
+                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                    addr = addr.ipv4_mapped
+                trusted = addr.is_loopback or addr.is_private
+            except ValueError:
+                trusted = False
+        else:
+            trusted = TRUST_PROXY in ("1", "true", "yes", "on")
+        if not trusted:
+            return peer
+        candidates = [p.strip() for p in self.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+        for candidate in reversed(candidates):
+            try:
+                ipaddress.ip_address(candidate)
+                return candidate
+            except ValueError:
+                continue
+        real = self.headers.get("X-Real-IP", "").strip()
+        if real:
+            try:
+                ipaddress.ip_address(real)
+                return real
+            except ValueError:
+                pass
+        return peer
+
+    def _login_retry_after(self):
+        ip = self._client_ip()
+        now = time.time()
+        with _login_failures_lock:
+            attempts = [t for t in _login_failures.get(ip, []) if now - t < LOGIN_WINDOW]
+            if attempts:
+                _login_failures[ip] = attempts
+            else:
+                _login_failures.pop(ip, None)
+            if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+                return max(1, int(LOGIN_WINDOW - (now - attempts[0])) + 1)
+            return 0
+
+    def _record_login_failure(self):
+        ip = self._client_ip()
+        now = time.time()
+        with _login_failures_lock:
+            if len(_login_failures) > 5000:
+                stale = [
+                    k for k, v in _login_failures.items()
+                    if not v or now - v[-1] > LOGIN_WINDOW
+                ]
+                for k in stale:
+                    _login_failures.pop(k, None)
+            attempts = [t for t in _login_failures.get(ip, []) if now - t < LOGIN_WINDOW]
+            attempts.append(now)
+            _login_failures[ip] = attempts[-LOGIN_MAX_ATTEMPTS:]
+
+    def _clear_login_failures(self):
+        ip = self._client_ip()
+        with _login_failures_lock:
+            _login_failures.pop(ip, None)
+
+    def _cookie_token(self):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except CookieError:
+            return ""
+        morsel = jar.get(COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+    def _cookie_header(self, value, max_age):
+        parts = [
+            "%s=%s" % (COOKIE_NAME, value),
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=%d" % max_age,
+        ]
+        if self._is_https():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _unsafe_request_allowed(self):
+        site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if site:
+            return site in ("same-origin", "none")
+        origin = self.headers.get("Origin", "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False
+            host_header = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+            host_header = host_header.split(",")[0].strip()
+            try:
+                origin_host = urlsplit(origin).hostname
+                host_name = urlsplit("//" + host_header).hostname
+            except ValueError:
+                return False
+            if not origin_host or not host_name or origin_host.lower() != host_name.lower():
+                return False
+        return True
+
+    def _require_json(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._json(415, {"error": "Content-Type 必须是 application/json"})
+            return False
+        return True
+
+    def _https_allowed(self, path):
+        if not REQUIRE_HTTPS or path == "/healthz" or self._is_https():
+            return True
+        self._json(403, {"error": "仅允许通过 HTTPS 访问"})
+        return False
+
+    def _session_authenticated(self):
+        return session_valid(self._cookie_token())
 
     def _require_auth(self):
         if not password_configured():
             self._json(401, {"error": "请先在网页设置登录密码"})
             return False
-        if self._authorized():
+        if self._session_authenticated():
             return True
+        header = self.headers.get("X-Token", "").strip()
+        if header:
+            retry_after = self._login_retry_after()
+            if retry_after:
+                self._json(
+                    429, {"error": "密码尝试次数过多，请稍后再试"},
+                    {"Retry-After": str(retry_after)}
+                )
+                return False
+            if password_matches(header):
+                return True
+            self._record_login_failure()
         self._json(401, {"error": "未授权，请输入访问密码"})
         return False
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if not self._https_allowed(path):
+            return
         if path == "/" or path == "/index.html":
             try:
-                with open(os.path.join(APP_DIR, "index.html"), "rb") as f:
-                    self._send(200, f.read(), "text/html; charset=utf-8")
+                with open(os.path.join(APP_DIR, "index.html"), "r", encoding="utf-8") as f:
+                    html = f.read()
             except OSError:
                 self._send(500, "index.html missing", "text/plain; charset=utf-8")
+                return
+            nonce = secrets.token_urlsafe(16)
+            html = html.replace("__CSP_NONCE__", nonce)
+            csp = (
+                "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            ) % (nonce, nonce)
+            self._send(
+                200, html, "text/html; charset=utf-8",
+                {"Content-Security-Policy": csp}
+            )
             return
         if path == "/healthz":
             self._json(200, {"ok": True})
@@ -433,19 +651,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/config":
             configured = password_configured()
-            self._json(200, {
-                "default_broadcast": DEFAULT_BROADCAST,
-                "default_port": DEFAULT_PORT,
+            authenticated = configured and self._session_authenticated()
+            payload = {
                 "password_required": configured,
                 "setup_required": not configured,
-                "password_source": password_source(),
+                "authenticated": authenticated,
                 "token_required": configured,
-            })
+            }
+            if authenticated:
+                payload["default_broadcast"] = DEFAULT_BROADCAST
+                payload["default_port"] = DEFAULT_PORT
+            self._json(200, payload)
             return
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if not self._https_allowed(path):
+            return
+        if not self._unsafe_request_allowed():
+            self._json(403, {"error": "请求来源校验失败"})
+            return
+        if not self._require_json():
+            return
         if path == "/api/setup":
             body = self._read_json()
             if not isinstance(body, dict):
@@ -471,7 +699,11 @@ class Handler(BaseHTTPRequestHandler):
             if not set_password(password):
                 self._json(409, {"error": "登录密码已设置，请直接登录"})
                 return
-            self._json(200, {"ok": True})
+            token = create_session()
+            self._json(
+                200, {"ok": True},
+                {"Set-Cookie": self._cookie_header(token, SESSION_TTL)}
+            )
             return
         if path == "/api/login":
             body = self._read_json()
@@ -481,12 +713,33 @@ class Handler(BaseHTTPRequestHandler):
             if not password_configured():
                 self._json(400, {"error": "请先在网页设置登录密码"})
                 return
+            retry_after = self._login_retry_after()
+            if retry_after:
+                self._json(
+                    429,
+                    {"error": "密码尝试次数过多，请 %d 秒后再试" % retry_after},
+                    {"Retry-After": str(retry_after)}
+                )
+                return
             candidate = body.get("password", "")
             if isinstance(candidate, str) and password_matches(candidate.strip()):
-                self._json(200, {"ok": True})
+                self._clear_login_failures()
+                token = create_session()
+                self._json(
+                    200, {"ok": True},
+                    {"Set-Cookie": self._cookie_header(token, SESSION_TTL)}
+                )
             else:
+                self._record_login_failure()
                 time.sleep(0.4)
                 self._json(401, {"error": "密码不正确"})
+            return
+        if path == "/api/logout":
+            destroy_session(self._cookie_token())
+            self._json(
+                200, {"ok": True},
+                {"Set-Cookie": self._cookie_header("", 0)}
+            )
             return
         if path not in ("/api/wake", "/api/devices"):
             self._json(404, {"error": "not found"})
@@ -564,6 +817,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = self.path.split("?", 1)[0]
+        if not self._https_allowed(path):
+            return
+        if not self._unsafe_request_allowed():
+            self._json(403, {"error": "请求来源校验失败"})
+            return
+        if not self._require_json():
+            return
         if path != "/api/devices":
             self._json(404, {"error": "not found"})
             return
@@ -610,6 +870,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = self.path.split("?", 1)[0]
+        if not self._https_allowed(path):
+            return
+        if not self._unsafe_request_allowed():
+            self._json(403, {"error": "请求来源校验失败"})
+            return
+        if not self._require_json():
+            return
         if path != "/api/devices":
             self._json(404, {"error": "not found"})
             return
@@ -637,10 +904,16 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     init_data()
     init_auth()
-    server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
-    print("WOL web/API listening on http://0.0.0.0:%d" % HTTP_PORT, flush=True)
-    print("Default broadcast=%s port=%d password=%s" % (
-        DEFAULT_BROADCAST, DEFAULT_PORT, password_source()), flush=True)
+    server = ThreadingHTTPServer((BIND_HOST, HTTP_PORT), Handler)
+    print("WOL web/API listening on http://%s:%d" % (BIND_HOST, HTTP_PORT), flush=True)
+    print(
+        "Default broadcast=%s port=%d password=%s require_https=%s trust_proxy=%s"
+        % (
+            DEFAULT_BROADCAST, DEFAULT_PORT, password_source(),
+            "on" if REQUIRE_HTTPS else "off", TRUST_PROXY,
+        ),
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

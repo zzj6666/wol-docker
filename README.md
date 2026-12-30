@@ -46,6 +46,32 @@ docker compose up -d --build
 
 > 必须使用 `network_mode: host`：广播包从宿主机网卡直接发出，才能真正到达局域网。
 
+## 公网访问 / 反向代理（Caddy、Lucky）
+
+应用本身只提供 HTTP，**不要直接把 8080 端口暴露到公网**。请用 Caddy 或 Lucky 做 HTTPS 反向代理，并只对外开放 443（80 用于跳转/证书申请）：
+
+1. **限制监听地址**：和反代在同一台机器上时，在 `.env` 设置 `WOL_BIND_HOST=127.0.0.1`（反代在 Docker 桥接网络中时要用宿主机内网 IP 或让反代使用 host 网络），再用防火墙/安全组封住 8080。
+2. **开启强制 HTTPS**：在 `.env` 设置 `WOL_REQUIRE_HTTPS=true`，反代透传 `X-Forwarded-Proto: https`（Caddy 默认会自动带；Lucky 请确认已开启/透传该请求头），否则直接访问会返回 403。
+3. **反代不要缓存、不要改写 Cookie**，并把 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 原样传给后端。
+
+Caddy 示例（自动申请证书）：
+
+```caddyfile
+wol.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Lucky 示例：添加反向代理规则，前端域名 `https://wol.example.com`，后端地址 `http://127.0.0.1:8080`（按实际网络填写），开启 HTTPS，并保留原始 Host / 转发头。
+
+安全机制说明：
+
+- 登录成功后使用 `HttpOnly` + `SameSite=Strict` 的随机会话 Cookie（HTTPS 下自动加 `Secure`），浏览器不再保存密码，也不在每次请求里发送密码；会话默认 7 天，重启容器后需重新登录。
+- 同一 IP 15 分钟内密码错误 5 次会被暂时限制登录（API 的 `X-Token` 错误同样计数），返回 429。
+- 响应带 CSP、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy: no-referrer`、HSTS 等安全头；写操作校验 `Origin` / `Sec-Fetch-Site` 并要求 `Content-Type: application/json`。
+- 反代 IP 识别：默认 `WOL_TRUST_PROXY=auto`，仅当直连来源是回环或内网地址（反代在本机/内网/Docker 网络）时才采信 `X-Forwarded-For`，并取最右侧（由反代追加）的地址；也可强制设为 `true` 或 `false`。
+- 首次部署若未设置 `WOL_PASSWORD`，最先访问设置页面的人可以设置密码，因此请**先设置好密码或配置 `WOL_PASSWORD` 再暴露到公网**。
+
 可选环境变量（在 `docker-compose.yml` 中配置）：
 
 | 变量 | 默认值 | 说明 |
@@ -55,13 +81,17 @@ docker compose up -d --build
 | `WOL_PORT` | `9` | 默认 WOL 端口（7 也常见，可在添加设备时单独指定） |
 | `WOL_PASSWORD` | 空 | 访问密码（只需输入密码）。留空时首次打开网页需先设置密码；填写后直接生效并优先于网页设置的密码 |
 | `WOL_TOKEN` | 空 | 兼容旧版的别名；未设置 `WOL_PASSWORD` 时作为密码使用 |
+| `WOL_BIND_HOST` | `0.0.0.0` | 监听地址；反代同机部署建议 `127.0.0.1` |
+| `WOL_REQUIRE_HTTPS` | `false` | 设为 `true` 后除 `/healthz` 外仅允许 `X-Forwarded-Proto: https` 的请求 |
+| `WOL_TRUST_PROXY` | `auto` | 是否采信 `X-Forwarded-For`：`auto` / `true` / `false` |
+| `WOL_SESSION_HOURS` | `168` | 登录会话有效期（小时） |
 | `WOL_DEVICES` | 空 | 首次启动初始化设备列表，JSON 数组字符串 |
 
 设备列表保存在 `./data/devices.json`，网页设置的密码哈希保存在同目录的 `auth.json`，容器重建不会丢失。添加/编辑设备时 IP 可手动填写（留空自动检测），扫描局域网/刷新状态时会自动更新匹配到的设备 IP。
 
 ## HTTP API
 
-所有接口返回 JSON。访问受保护接口时需带请求头 `X-Token: <密码>`（网页登录后会自动携带）。
+所有接口返回 JSON。受保护接口需要登录会话 Cookie（网页登录后自动获得，HttpOnly），也兼容请求头 `X-Token: <密码>`（适合脚本调用，密码错误次数过多会被限流）。
 
 ### 首次设置密码（仅未配置密码时可用）
 
@@ -81,7 +111,16 @@ curl -X POST http://<宿主机IP>:8080/api/login \
   -d '{"password":"change-me"}'
 ```
 
-密码正确返回 `{"ok":true}`，错误返回 401。
+密码正确返回 `{"ok":true}` 并设置 `wol_session` 会话 Cookie（默认 168 小时），错误返回 401；同一 IP 15 分钟内连续失败 5 次返回 429。网页首次设置密码成功后也会自动建立会话。
+
+### 退出登录
+
+```bash
+curl -X POST http://<宿主机IP>:8080/api/logout \
+  -H 'Content-Type: application/json'
+```
+
+销毁当前会话并清除 Cookie。
 
 ### 获取设备列表
 

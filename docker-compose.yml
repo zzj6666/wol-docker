@@ -14,5 +14,13 @@ services:
       # 访问密码：留空时首次打开网页会要求设置登录密码（加盐哈希保存在数据目录）
       # 也可以在这里填写 WOL_PASSWORD 直接指定/修改密码；兼容旧的 WOL_TOKEN 变量
       WOL_PASSWORD: "${WOL_PASSWORD:-}"
+      # 监听地址：和 Caddy/Lucky 同机部署时建议改成 127.0.0.1，只让反代访问
+      WOL_BIND_HOST: "${WOL_BIND_HOST:-0.0.0.0}"
+      # 公网反代场景建议开启：要求 X-Forwarded-Proto 为 https
+      WOL_REQUIRE_HTTPS: "${WOL_REQUIRE_HTTPS:-false}"
+      # 是否信任反代的 X-Forwarded-For：auto 表示仅当直连方是回环/内网地址时信任
+      WOL_TRUST_PROXY: "${WOL_TRUST_PROXY:-auto}"
+      # 登录会话有效期（小时）
+      WOL_SESSION_HOURS: "${WOL_SESSION_HOURS:-168}"
     volumes:
       - ${WOL_DATA_DIR:-./data}:/data
