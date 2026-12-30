@@ -14,11 +14,14 @@ docker pull zzjnb/wol-docker:latest
 docker run -d --name wol --restart unless-stopped \
   --network host \
   -e WOL_BROADCAST=192.168.0.255 \
+  -e WOL_PASSWORD=change-me \
   -v "$(pwd)/data:/data" \
   zzjnb/wol-docker:latest
 ```
 
 也可以克隆仓库后用 `docker compose up -d`（或 `docker compose up -d --build` 本地构建）。
+
+设置 `WOL_PASSWORD` 后，打开网页会先看到**密码登录页**（只需输入密码，没有用户名）；登录后右上角可「退出登录」。
 
 ## 前置条件
 
@@ -48,19 +51,30 @@ docker compose up -d --build
 | `PORT` | `8080` | 网页/API 监听端口 |
 | `WOL_BROADCAST` | `255.255.255.255` | 默认广播地址，建议改成网段广播如 `192.168.0.255` |
 | `WOL_PORT` | `9` | 默认 WOL 端口（7 也常见，可在添加设备时单独指定） |
-| `WOL_TOKEN` | 空 | 设置后网页/API 需要访问令牌（请求头 `X-Token`） |
+| `WOL_PASSWORD` | 空 | 网页登录密码（只需输入密码）；设置后 API 需带请求头 `X-Token: <密码>`。留空则不启用验证 |
+| `WOL_TOKEN` | 空 | 兼容旧版的别名；未设置 `WOL_PASSWORD` 时作为密码使用 |
 | `WOL_DEVICES` | 空 | 首次启动初始化设备列表，JSON 数组字符串 |
 
 设备列表保存在 `./data/devices.json`，容器重建不会丢失。添加/编辑设备时 IP 可手动填写（留空自动检测），扫描局域网/刷新状态时会自动更新匹配到的设备 IP。
 
 ## HTTP API
 
-所有接口返回 JSON。若设置了 `WOL_TOKEN`，需带请求头 `X-Token: <token>`。
+所有接口返回 JSON。若设置了 `WOL_PASSWORD`，需带请求头 `X-Token: <密码>`（网页登录后会自动携带）。
+
+### 验证密码 / 登录
+
+```bash
+curl -X POST http://<宿主机IP>:8080/api/login \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"change-me"}'
+```
+
+密码正确返回 `{"ok":true}`，错误返回 401。
 
 ### 获取设备列表
 
 ```bash
-curl http://<宿主机IP>:8080/api/devices
+curl -H 'X-Token: change-me' http://<宿主机IP>:8080/api/devices
 ```
 
 ### 添加设备

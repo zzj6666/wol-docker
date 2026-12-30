@@ -1,4 +1,5 @@
 import fcntl
+import hmac
 import ipaddress
 import json
 import os
@@ -14,6 +15,7 @@ DATA_FILE = os.environ.get("DATA_FILE", "/data/devices.json")
 DEFAULT_BROADCAST = os.environ.get("WOL_BROADCAST", "255.255.255.255").strip()
 DEFAULT_PORT = int(os.environ.get("WOL_PORT", "9"))
 TOKEN = os.environ.get("WOL_TOKEN", "").strip()
+PASSWORD = os.environ.get("WOL_PASSWORD", "").strip() or TOKEN
 HTTP_PORT = int(os.environ.get("PORT", "8080"))
 
 _lock = threading.Lock()
@@ -291,15 +293,20 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return None
 
-    def _authorized(self):
-        if not TOKEN:
+    def _secret_matches(self, candidate):
+        if not PASSWORD:
             return True
-        return self.headers.get("X-Token", "").strip() == TOKEN
+        return hmac.compare_digest(
+            str(candidate).encode("utf-8"), PASSWORD.encode("utf-8")
+        )
+
+    def _authorized(self):
+        return self._secret_matches(self.headers.get("X-Token", "").strip())
 
     def _require_auth(self):
         if self._authorized():
             return True
-        self._json(401, {"error": "未授权，请提供访问令牌"})
+        self._json(401, {"error": "未授权，请输入访问密码"})
         return False
 
     def do_GET(self):
@@ -350,13 +357,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "default_broadcast": DEFAULT_BROADCAST,
                 "default_port": DEFAULT_PORT,
-                "token_required": bool(TOKEN),
+                "password_required": bool(PASSWORD),
+                "token_required": bool(PASSWORD),
             })
             return
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/api/login":
+            body = self._read_json()
+            if body is None:
+                self._json(400, {"error": "请求体不是合法 JSON"})
+                return
+            if self._secret_matches(body.get("password", "")):
+                self._json(200, {"ok": True})
+            else:
+                time.sleep(0.4)
+                self._json(401, {"error": "密码不正确"})
+            return
         if path not in ("/api/wake", "/api/devices"):
             self._json(404, {"error": "not found"})
             return
@@ -507,8 +526,8 @@ def main():
     init_data()
     server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
     print("WOL web/API listening on http://0.0.0.0:%d" % HTTP_PORT, flush=True)
-    print("Default broadcast=%s port=%d token=%s" % (
-        DEFAULT_BROADCAST, DEFAULT_PORT, "on" if TOKEN else "off"), flush=True)
+    print("Default broadcast=%s port=%d password=%s" % (
+        DEFAULT_BROADCAST, DEFAULT_PORT, "on" if PASSWORD else "off"), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
