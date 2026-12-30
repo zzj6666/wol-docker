@@ -1,9 +1,11 @@
 import fcntl
+import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import struct
 import threading
@@ -14,11 +16,17 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.environ.get("DATA_FILE", "/data/devices.json")
 DEFAULT_BROADCAST = os.environ.get("WOL_BROADCAST", "255.255.255.255").strip()
 DEFAULT_PORT = int(os.environ.get("WOL_PORT", "9"))
+AUTH_FILE = os.environ.get("AUTH_FILE") or os.path.join(
+    os.path.dirname(DATA_FILE) or ".", "auth.json"
+)
 TOKEN = os.environ.get("WOL_TOKEN", "").strip()
-PASSWORD = os.environ.get("WOL_PASSWORD", "").strip() or TOKEN
+ENV_PASSWORD = os.environ.get("WOL_PASSWORD", "").strip() or TOKEN
 HTTP_PORT = int(os.environ.get("PORT", "8080"))
+PBKDF2_ITERATIONS = 120000
 
 _lock = threading.Lock()
+_auth_lock = threading.Lock()
+_stored_auth = None
 
 
 def normalize_mac(value):
@@ -83,6 +91,82 @@ def init_data():
         except (json.JSONDecodeError, ValueError):
             pass
     save_devices(devices)
+
+
+def load_stored_auth():
+    try:
+        with open(AUTH_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        salt = bytes.fromhex(data["salt"])
+        digest = bytes.fromhex(data["hash"])
+        iterations = int(data["iterations"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+    if not salt or not digest or iterations <= 0:
+        return None
+    return {"salt": salt, "hash": digest, "iterations": iterations}
+
+
+def init_auth():
+    global _stored_auth
+    _stored_auth = None if ENV_PASSWORD else load_stored_auth()
+
+
+def password_source():
+    if ENV_PASSWORD:
+        return "env"
+    if _stored_auth is not None:
+        return "stored"
+    return "none"
+
+
+def password_configured():
+    return password_source() != "none"
+
+
+def password_matches(candidate):
+    candidate = str(candidate)
+    if ENV_PASSWORD:
+        return hmac.compare_digest(
+            candidate.encode("utf-8"), ENV_PASSWORD.encode("utf-8")
+        )
+    auth = _stored_auth
+    if auth is None:
+        return False
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", candidate.encode("utf-8"), auth["salt"], auth["iterations"]
+    )
+    return hmac.compare_digest(digest, auth["hash"])
+
+
+def set_password(password):
+    global _stored_auth
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
+    )
+    record = {
+        "version": 1,
+        "algorithm": "pbkdf2_sha256",
+        "iterations": PBKDF2_ITERATIONS,
+        "salt": salt.hex(),
+        "hash": digest.hex(),
+    }
+    with _auth_lock:
+        if ENV_PASSWORD or _stored_auth is not None:
+            return False
+        parent = os.path.dirname(AUTH_FILE) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp = AUTH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, AUTH_FILE)
+        _stored_auth = {"salt": salt, "hash": digest, "iterations": PBKDF2_ITERATIONS}
+        return True
 
 
 def send_magic_packet(mac, broadcast=None, port=None):
@@ -293,17 +377,13 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return None
 
-    def _secret_matches(self, candidate):
-        if not PASSWORD:
-            return True
-        return hmac.compare_digest(
-            str(candidate).encode("utf-8"), PASSWORD.encode("utf-8")
-        )
-
     def _authorized(self):
-        return self._secret_matches(self.headers.get("X-Token", "").strip())
+        return password_matches(self.headers.get("X-Token", "").strip())
 
     def _require_auth(self):
+        if not password_configured():
+            self._json(401, {"error": "请先在网页设置登录密码"})
+            return False
         if self._authorized():
             return True
         self._json(401, {"error": "未授权，请输入访问密码"})
@@ -352,25 +432,57 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"devices": devices})
             return
         if path == "/api/config":
-            if not self._require_auth():
-                return
+            configured = password_configured()
             self._json(200, {
                 "default_broadcast": DEFAULT_BROADCAST,
                 "default_port": DEFAULT_PORT,
-                "password_required": bool(PASSWORD),
-                "token_required": bool(PASSWORD),
+                "password_required": configured,
+                "setup_required": not configured,
+                "password_source": password_source(),
+                "token_required": configured,
             })
             return
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path == "/api/login":
+        if path == "/api/setup":
             body = self._read_json()
-            if body is None:
+            if not isinstance(body, dict):
                 self._json(400, {"error": "请求体不是合法 JSON"})
                 return
-            if self._secret_matches(body.get("password", "")):
+            if ENV_PASSWORD:
+                self._json(409, {"error": "登录密码已通过环境变量 WOL_PASSWORD 设置"})
+                return
+            if _stored_auth is not None:
+                self._json(409, {"error": "登录密码已设置，请直接登录"})
+                return
+            raw = body.get("password")
+            if not isinstance(raw, str) or not raw.strip():
+                self._json(400, {"error": "请输入密码"})
+                return
+            password = raw.strip()
+            if len(password) < 4:
+                self._json(400, {"error": "密码至少 4 位"})
+                return
+            if len(password) > 128:
+                self._json(400, {"error": "密码不能超过 128 位"})
+                return
+            if not set_password(password):
+                self._json(409, {"error": "登录密码已设置，请直接登录"})
+                return
+            self._json(200, {"ok": True})
+            return
+        if path == "/api/login":
+            body = self._read_json()
+            if not isinstance(body, dict):
+                self._json(400, {"error": "请求体不是合法 JSON"})
+                return
+            if not password_configured():
+                self._json(400, {"error": "请先在网页设置登录密码"})
+                return
+            candidate = body.get("password", "")
+            if isinstance(candidate, str) and password_matches(candidate.strip()):
                 self._json(200, {"ok": True})
             else:
                 time.sleep(0.4)
@@ -524,10 +636,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_data()
+    init_auth()
     server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
     print("WOL web/API listening on http://0.0.0.0:%d" % HTTP_PORT, flush=True)
     print("Default broadcast=%s port=%d password=%s" % (
-        DEFAULT_BROADCAST, DEFAULT_PORT, "on" if PASSWORD else "off"), flush=True)
+        DEFAULT_BROADCAST, DEFAULT_PORT, password_source()), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

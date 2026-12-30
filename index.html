@@ -286,6 +286,13 @@
     margin: 10px 2px 0; font-size: 12.5px; color: var(--danger); text-align: left;
   }
   .login-submit { width: 100%; margin-top: 18px; padding: 12px 18px; font-size: 15px; }
+  .setup-second { margin-top: 10px; }
+  .setup-hint { margin: 12px 2px 0; text-align: left; font-size: 11.5px; line-height: 1.65; }
+  .login-foot { margin: 16px 0 0; font-size: 11.5px; color: #9aa3b5; line-height: 1.65; }
+  .login-foot code, .setup-hint code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px; padding: 1px 5px; border-radius: 5px; background: #f1f4fb;
+  }
 
   /* ---------- Toast ---------- */
   #toast {
@@ -333,6 +340,28 @@
     </div>
     <p class="login-error" id="login-error" hidden></p>
     <button type="submit" class="btn btn-primary login-submit" id="login-submit">登录</button>
+    <p class="login-foot">忘记密码？可在数据目录删除 <code>auth.json</code> 并重启容器后重新设置，或用环境变量 <code>WOL_PASSWORD</code> 指定新密码。</p>
+  </form>
+</div>
+
+<div class="login-screen" id="setup-screen" hidden>
+  <form class="login-card" id="setup-form" novalidate>
+    <div class="login-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+    </div>
+    <h1>首次使用</h1>
+    <p class="login-sub">请设置一个访问密码，之后登录只需输入密码</p>
+    <div class="login-input">
+      <input type="password" id="setup-password" placeholder="设置密码（至少 4 位）" autocomplete="new-password" spellcheck="false" aria-label="设置密码">
+      <button type="button" class="login-eye" id="setup-eye-1" aria-label="显示密码">显示</button>
+    </div>
+    <div class="login-input setup-second">
+      <input type="password" id="setup-password2" placeholder="再次输入密码" autocomplete="new-password" spellcheck="false" aria-label="确认密码">
+      <button type="button" class="login-eye" id="setup-eye-2" aria-label="显示确认密码">显示</button>
+    </div>
+    <p class="login-error" id="setup-error" hidden></p>
+    <p class="form-hint setup-hint">密码会加盐加密后保存在数据目录；也可以改用环境变量 <code>WOL_PASSWORD</code> 指定密码后重启容器。</p>
+    <button type="submit" class="btn btn-primary login-submit" id="setup-submit">设置密码并进入</button>
   </form>
 </div>
 
@@ -476,6 +505,7 @@ function clearSession() {
 
 function showLogin(message = "") {
   $("#app").hidden = true;
+  $("#setup-screen").hidden = true;
   $("#login-screen").hidden = false;
   const err = $("#login-error");
   err.textContent = message;
@@ -493,9 +523,46 @@ function showLoginError(message) {
   err.hidden = false;
 }
 
+function showSetup(message = "") {
+  $("#app").hidden = true;
+  $("#login-screen").hidden = true;
+  $("#setup-screen").hidden = false;
+  const err = $("#setup-error");
+  err.textContent = message;
+  err.hidden = !message;
+  for (const [inputId, btnId] of [
+    ["#setup-password", "#setup-eye-1"],
+    ["#setup-password2", "#setup-eye-2"]
+  ]) {
+    const input = $(inputId);
+    input.value = "";
+    input.type = "password";
+    $(btnId).textContent = "显示";
+  }
+  setTimeout(() => $("#setup-password").focus(), 30);
+}
+
+function showSetupError(message) {
+  const err = $("#setup-error");
+  err.textContent = message;
+  err.hidden = false;
+}
+
 function showApp() {
   $("#login-screen").hidden = true;
+  $("#setup-screen").hidden = true;
   $("#app").hidden = false;
+}
+
+function bindPasswordToggle(inputId, btnId) {
+  const input = $(inputId);
+  const btn = $(btnId);
+  btn.addEventListener("click", () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.textContent = show ? "隐藏" : "显示";
+    input.focus();
+  });
 }
 
 async function api(path, options = {}) {
@@ -907,11 +974,11 @@ function applyConfig(cfg) {
   updateDialogHint();
 }
 
-/* ---------- 登录 ---------- */
+/* ---------- 登录 / 首次设置 ---------- */
 $("#login-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const input = $("#login-password");
-  const pwd = input.value;
+  const pwd = input.value.trim();
   if (!pwd) {
     showLoginError("请输入密码");
     input.focus();
@@ -945,13 +1012,67 @@ $("#login-password").addEventListener("input", () => {
   $("#login-error").hidden = true;
 });
 
-$("#login-eye").addEventListener("click", () => {
-  const input = $("#login-password");
-  const show = input.type === "password";
-  input.type = show ? "text" : "password";
-  $("#login-eye").textContent = show ? "隐藏" : "显示";
-  input.focus();
+bindPasswordToggle("#login-password", "#login-eye");
+bindPasswordToggle("#setup-password", "#setup-eye-1");
+bindPasswordToggle("#setup-password2", "#setup-eye-2");
+
+$("#setup-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const input1 = $("#setup-password");
+  const input2 = $("#setup-password2");
+  const pwd = input1.value.trim();
+  if (!pwd) {
+    showSetupError("请输入密码");
+    input1.focus();
+    return;
+  }
+  if (pwd.length < 4) {
+    showSetupError("密码至少 4 位");
+    input1.focus();
+    return;
+  }
+  if (pwd !== input2.value.trim()) {
+    showSetupError("两次输入的密码不一致");
+    input2.focus();
+    return;
+  }
+  const btn = $("#setup-submit");
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span><span>保存中…</span>';
+  try {
+    await api("/api/setup", {
+      method: "POST",
+      body: JSON.stringify({ password: pwd }),
+      skipLoginGate: true
+    });
+    state.token = pwd;
+    localStorage.setItem("wol_token", pwd);
+    state.config = Object.assign({}, state.config, {
+      password_required: true,
+      setup_required: false,
+      token_required: true
+    });
+    applyConfig(state.config);
+    showApp();
+    await loadData();
+    if (!$("#app").hidden) toast("密码设置成功，已自动登录", "ok");
+  } catch (e) {
+    if (e.status === 409) {
+      showLogin(e.message || "登录密码已设置，请直接登录");
+    } else {
+      showSetupError(e.message || "设置失败");
+    }
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = "设置密码并进入";
+  }
 });
+
+for (const sel of ["#setup-password", "#setup-password2"]) {
+  $(sel).addEventListener("input", () => {
+    $("#setup-error").hidden = true;
+  });
+}
 
 $("#logout-btn").addEventListener("click", () => {
   clearSession();
@@ -984,6 +1105,14 @@ async function init() {
   try {
     const cfg = await api("/api/config");
     applyConfig(cfg);
+    if (cfg.setup_required) {
+      showSetup();
+      return;
+    }
+    if (cfg.password_required && !state.token) {
+      showLogin();
+      return;
+    }
     showApp();
     await loadData();
   } catch (e) {

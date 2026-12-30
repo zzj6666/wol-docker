@@ -21,7 +21,9 @@ docker run -d --name wol --restart unless-stopped \
 
 也可以克隆仓库后用 `docker compose up -d`（或 `docker compose up -d --build` 本地构建）。
 
-设置 `WOL_PASSWORD` 后，打开网页会先看到**密码登录页**（只需输入密码，没有用户名）；登录后右上角可「退出登录」。
+设置 `WOL_PASSWORD` 后，打开网页会先看到**密码登录页**（只需输入密码，没有用户名）；登录后工具栏可「退出登录」。
+
+如果**不设置** `WOL_PASSWORD`，首次打开网页会进入「首次使用」页面，要求先设置一个登录密码（输入两次确认），设置完成后自动登录。密码会加盐哈希后保存在数据目录的 `auth.json`，不保存明文。之后想改密码，可以设置环境变量 `WOL_PASSWORD` 并重启容器（环境变量优先于 `auth.json`）；或在数据目录删除 `auth.json` 并重启容器，刷新网页后重新设置。
 
 ## 前置条件
 
@@ -51,15 +53,25 @@ docker compose up -d --build
 | `PORT` | `8080` | 网页/API 监听端口 |
 | `WOL_BROADCAST` | `255.255.255.255` | 默认广播地址，建议改成网段广播如 `192.168.0.255` |
 | `WOL_PORT` | `9` | 默认 WOL 端口（7 也常见，可在添加设备时单独指定） |
-| `WOL_PASSWORD` | 空 | 网页登录密码（只需输入密码）；设置后 API 需带请求头 `X-Token: <密码>`。留空则不启用验证 |
+| `WOL_PASSWORD` | 空 | 访问密码（只需输入密码）。留空时首次打开网页需先设置密码；填写后直接生效并优先于网页设置的密码 |
 | `WOL_TOKEN` | 空 | 兼容旧版的别名；未设置 `WOL_PASSWORD` 时作为密码使用 |
 | `WOL_DEVICES` | 空 | 首次启动初始化设备列表，JSON 数组字符串 |
 
-设备列表保存在 `./data/devices.json`，容器重建不会丢失。添加/编辑设备时 IP 可手动填写（留空自动检测），扫描局域网/刷新状态时会自动更新匹配到的设备 IP。
+设备列表保存在 `./data/devices.json`，网页设置的密码哈希保存在同目录的 `auth.json`，容器重建不会丢失。添加/编辑设备时 IP 可手动填写（留空自动检测），扫描局域网/刷新状态时会自动更新匹配到的设备 IP。
 
 ## HTTP API
 
-所有接口返回 JSON。若设置了 `WOL_PASSWORD`，需带请求头 `X-Token: <密码>`（网页登录后会自动携带）。
+所有接口返回 JSON。访问受保护接口时需带请求头 `X-Token: <密码>`（网页登录后会自动携带）。
+
+### 首次设置密码（仅未配置密码时可用）
+
+```bash
+curl -X POST http://<宿主机IP>:8080/api/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"change-me"}'
+```
+
+密码至少 4 位。已通过环境变量 `WOL_PASSWORD` 或网页设置过密码后，此接口返回 409。
 
 ### 验证密码 / 登录
 
