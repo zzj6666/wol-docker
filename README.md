@@ -69,7 +69,7 @@ Lucky 示例：添加反向代理规则，前端域名 `https://wol.example.com`
 - 登录成功后使用 `HttpOnly` + `SameSite=Strict` 的随机会话 Cookie（HTTPS 下自动加 `Secure`），浏览器不再保存密码，也不在每次请求里发送密码；会话默认 7 天，重启容器后需重新登录。
 - 同一 IP 15 分钟内密码错误 5 次会被暂时限制登录（API 的 `X-Token` 错误同样计数），返回 429。
 - 响应带 CSP、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy: no-referrer`、HSTS 等安全头；写操作校验 `Origin` / `Sec-Fetch-Site` 并要求 `Content-Type: application/json`。
-- 反代 IP 识别：默认 `WOL_TRUST_PROXY=auto`，仅当直连来源是回环或内网地址（反代在本机/内网/Docker 网络）时才采信 `X-Forwarded-For`，并取最右侧（由反代追加）的地址；也可强制设为 `true` 或 `false`。
+- 反代 IP 识别：默认 `WOL_TRUST_PROXY=auto`，仅当直连来源是回环或内网地址（反代在本机/内网/Docker 网络）时才采信 `X-Forwarded-For`，并取最右侧（由反代追加）的地址；反代在公网其他服务器时，建议设为反代服务器的 IP 或 CIDR（逗号分隔可写多个），不要直接填 `true`，这样只有可信反代能提供真实客户端 IP。访问日志和登录限流都会使用识别出的客户端 IP。
 - 首次部署若未设置 `WOL_PASSWORD`，最先访问设置页面的人可以设置密码，因此请**先设置好密码或配置 `WOL_PASSWORD` 再暴露到公网**。
 
 可选环境变量（在 `docker-compose.yml` 中配置）：
@@ -83,7 +83,7 @@ Lucky 示例：添加反向代理规则，前端域名 `https://wol.example.com`
 | `WOL_TOKEN` | 空 | 兼容旧版的别名；未设置 `WOL_PASSWORD` 时作为密码使用 |
 | `WOL_BIND_HOST` | `0.0.0.0` | 监听地址；反代同机部署建议 `127.0.0.1` |
 | `WOL_REQUIRE_HTTPS` | `false` | 设为 `true` 后除 `/healthz` 外仅允许 `X-Forwarded-Proto: https` 的请求 |
-| `WOL_TRUST_PROXY` | `auto` | 是否采信 `X-Forwarded-For`：`auto` / `true` / `false` |
+| `WOL_TRUST_PROXY` | `auto` | 可信反代：`auto` / `true` / `false`，或逗号分隔的 IP/CIDR 列表（如 `43.143.95.213`） |
 | `WOL_SESSION_HOURS` | `168` | 登录会话有效期（小时） |
 | `WOL_DEVICES` | 空 | 首次启动初始化设备列表，JSON 数组字符串 |
 

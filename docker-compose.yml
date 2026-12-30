@@ -18,7 +18,7 @@ services:
       WOL_BIND_HOST: "${WOL_BIND_HOST:-0.0.0.0}"
       # 公网反代场景建议开启：要求 X-Forwarded-Proto 为 https
       WOL_REQUIRE_HTTPS: "${WOL_REQUIRE_HTTPS:-false}"
-      # 是否信任反代的 X-Forwarded-For：auto 表示仅当直连方是回环/内网地址时信任
+      # 可信反代：auto / true / false，或逗号分隔的反代 IP/CIDR 列表（日志与限流使用真实访客 IP）
       WOL_TRUST_PROXY: "${WOL_TRUST_PROXY:-auto}"
       # 登录会话有效期（小时）
       WOL_SESSION_HOURS: "${WOL_SESSION_HOURS:-168}"

@@ -30,6 +30,24 @@ REQUIRE_HTTPS = os.environ.get("WOL_REQUIRE_HTTPS", "").strip().lower() in (
 )
 TRUST_PROXY = os.environ.get("WOL_TRUST_PROXY", "auto").strip().lower()
 SESSION_TTL = max(300, int(os.environ.get("WOL_SESSION_HOURS", "168")) * 3600)
+
+
+def _parse_trusted_networks(value):
+    networks = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            pass
+    return networks
+
+
+TRUST_PROXY_NETWORKS = [] if TRUST_PROXY in (
+    "auto", "1", "0", "true", "false", "yes", "no", "on", "off"
+) else _parse_trusted_networks(TRUST_PROXY)
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_WINDOW = 900
 PBKDF2_ITERATIONS = 120000
@@ -410,7 +428,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         msg = re.sub(r"\?[^\s\"]*", "", fmt % args)
-        print("%s - %s" % (self.address_string(), msg), flush=True)
+        try:
+            ip = self._client_ip()
+        except Exception:
+            ip = self.address_string()
+        print("%s - %s" % (ip, msg), flush=True)
 
     def _is_https(self):
         proto = self.headers.get("X-Forwarded-Proto", "")
@@ -450,19 +472,27 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return None
 
+    def _peer_is_trusted(self, peer):
+        try:
+            addr = ipaddress.ip_address(peer)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return False
+        if TRUST_PROXY == "auto":
+            return addr.is_loopback or addr.is_private
+        if TRUST_PROXY in ("1", "true", "yes", "on"):
+            return True
+        if TRUST_PROXY in ("0", "false", "no", "off"):
+            return False
+        return any(
+            addr.version == net.version and addr in net
+            for net in TRUST_PROXY_NETWORKS
+        )
+
     def _client_ip(self):
         peer = self.client_address[0]
-        if TRUST_PROXY == "auto":
-            try:
-                addr = ipaddress.ip_address(peer)
-                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-                    addr = addr.ipv4_mapped
-                trusted = addr.is_loopback or addr.is_private
-            except ValueError:
-                trusted = False
-        else:
-            trusted = TRUST_PROXY in ("1", "true", "yes", "on")
-        if not trusted:
+        if not self._peer_is_trusted(peer):
             return peer
         candidates = [p.strip() for p in self.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
         for candidate in reversed(candidates):
