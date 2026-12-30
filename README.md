@@ -37,6 +37,8 @@ docker compose up -d --build
 
 打开浏览器访问 `http://<宿主机IP>:8080`。
 
+数据目录默认是项目下的 `./data`，可在项目根目录新建 `.env` 自定义（示例：`WOL_DATA_DIR=/vol1/1000/docker/wol/data`）。
+
 > 必须使用 `network_mode: host`：广播包从宿主机网卡直接发出，才能真正到达局域网。
 
 可选环境变量（在 `docker-compose.yml` 中配置）：
