@@ -83,7 +83,7 @@ Lucky 示例：添加反向代理规则，前端域名 `https://wol.example.com`
 | `WOL_TOKEN` | 空 | 兼容旧版的别名；未设置 `WOL_PASSWORD` 时作为密码使用 |
 | `WOL_BIND_HOST` | `0.0.0.0` | 监听地址；反代同机部署建议 `127.0.0.1` |
 | `WOL_REQUIRE_HTTPS` | `false` | 设为 `true` 后除 `/healthz` 外仅允许 `X-Forwarded-Proto: https` 的请求 |
-| `WOL_TRUST_PROXY` | `auto` | 可信反代：`auto` / `true` / `false`，或逗号分隔的 IP/CIDR 列表（如 `43.143.95.213`） |
+| `WOL_TRUST_PROXY` | `auto` | 可信反代：`auto` / `true` / `false`，或逗号分隔的 IP/CIDR 列表（如 `1.1.1.1`） |
 | `WOL_SESSION_HOURS` | `168` | 登录会话有效期（小时） |
 | `WOL_DEVICES` | 空 | 首次启动初始化设备列表，JSON 数组字符串 |
 
